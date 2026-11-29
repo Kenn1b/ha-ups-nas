@@ -1,0 +1,164 @@
+blueprint:
+  name: UPS – stäng ner NAS säkert vid strömavbrott
+  author: Kenn1b
+  source_url: https://github.com/Kenn1b/ha-ups-nas/blob/main/blueprints/ups-nas-avstangning.yaml
+  domain: automation
+  homeassistant:
+    min_version: 2024.10.0
+  description: >
+    När UPS:en gått på batteri en viss tid stängs NAS:en ner på ett kontrollerat sätt
+    (via sin egen integration), och därefter bryts strömmen i uttaget så att den kan
+    startas automatiskt när strömmen kommer tillbaka.
+    Kommer strömmen tillbaka innan dess avbryts allt.
+
+
+    Läser NUT:s råa statusflaggor (t.ex. `OB DISCHRG`), inte textsensorn
+    ("On Battery, Battery Discharging"), så att det fungerar oavsett vilka andra
+    flaggor UPS:en skickar.
+
+
+    Använd tillsammans med blueprinten **UPS – starta NAS när strömmen är tillbaka**.
+  input:
+    ups_status:
+      name: UPS-status (råa flaggor)
+      description: >
+        NUT-sensorn med de råa statusflaggorna, oftast kallad *Statusdata*
+        (värden som `OL`, `OB DISCHRG`, `OL CHRG`). Inte sensorn *Status*.
+      selector:
+        entity:
+          filter:
+            - integration: nut
+              domain: sensor
+    minuter_pa_batteri:
+      name: Minuter på batteri innan nedstängning
+      description: Korta avbrott ska inte stänga ner NAS:en.
+      default: 3
+      selector:
+        number:
+          min: 1
+          max: 30
+          unit_of_measurement: min
+    nedstangning:
+      name: Åtgärd som stänger ner NAS:en
+      description: >
+        T.ex. TrueNAS-integrationens avstängningsåtgärd, en knapp (`button.press`)
+        eller ett `shell_command`. Den ska be NAS:en stänga ner sig själv på ett
+        kontrollerat sätt.
+      selector:
+        action:
+    nas_sensor:
+      name: Sensor som visar att NAS:en är igång
+      description: >
+        En sensor från NAS:ens integration som blir `unavailable` när NAS:en är avstängd,
+        t.ex. upptid eller CPU-last.
+      selector:
+        entity:
+    uttag:
+      name: Uttag till NAS:en
+      description: Smart uttag som NAS:en sitter i. Stängs av när NAS:en har stängt ner.
+      selector:
+        entity:
+          filter:
+            - domain: switch
+    effekt:
+      name: Effektsensor för uttaget
+      description: Uttagets effektmätning i watt.
+      selector:
+        entity:
+          filter:
+            - domain: sensor
+              device_class: power
+    effekt_avstangd:
+      name: Effekt när NAS:en är avstängd
+      description: Under det här värdet räknas NAS:en som avstängd.
+      default: 3
+      selector:
+        number:
+          min: 0.5
+          max: 30
+          step: 0.5
+          unit_of_measurement: W
+    max_vantan:
+      name: Längsta väntan på nedstängning
+      description: Strömmen bryts senast efter så här lång tid, även om NAS:en inte rapporterat sig avstängd.
+      default: 8
+      selector:
+        number:
+          min: 2
+          max: 30
+          unit_of_measurement: min
+    telefon:
+      name: Telefon för notiser
+      selector:
+        device:
+          filter:
+            - integration: mobile_app
+
+mode: restart
+
+# Mallar i triggrar ser bara trigger_variables, inte variables
+trigger_variables:
+  ups_status: !input ups_status
+
+variables:
+  ups_status: !input ups_status
+  nas_sensor: !input nas_sensor
+  effekt: !input effekt
+  effekt_avstangd: !input effekt_avstangd
+  minuter_pa_batteri: !input minuter_pa_batteri
+
+triggers:
+  - alias: UPS:en går på batteri (flaggan OB)
+    trigger: template
+    value_template: "{{ 'OB' in states(ups_status).split() }}"
+
+actions:
+  - alias: Vänta – kommer nätströmmen (OL) tillbaka hinner vi avbryta
+    wait_for_trigger:
+      - trigger: template
+        value_template: "{{ 'OL' in states(ups_status).split() }}"
+    timeout:
+      minutes: !input minuter_pa_batteri
+    continue_on_timeout: true
+  - if:
+      - condition: template
+        value_template: "{{ wait.trigger is none }}"
+    then:
+      - domain: mobile_app
+        type: notify
+        device_id: !input telefon
+        title: "⚠️ Strömavbrott: NAS:en stängs ner"
+        message: >
+          Strömmen har varit borta i {{ minuter_pa_batteri | int }} minuter.
+          NAS:en stängs ner nu.
+        data:
+          priority: high
+          ttl: 0
+      - alias: Be NAS:en stänga ner sig själv
+        sequence: !input nedstangning
+        continue_on_error: true
+      - alias: Vänta tills NAS:en är avstängd (låg effekt och integrationen tyst i 30 s)
+        wait_for_trigger:
+          - trigger: template
+            value_template: >
+              {{ states(effekt) | float(99) < effekt_avstangd | float
+                 and states(nas_sensor) in ['unavailable', 'unknown'] }}
+            for:
+              seconds: 30
+        timeout:
+          minutes: !input max_vantan
+        continue_on_timeout: true
+      - alias: Bryt strömmen, så att NAS:en startar när uttaget slås på igen
+        action: switch.turn_off
+        target:
+          entity_id: !input uttag
+    else:
+      - domain: mobile_app
+        type: notify
+        device_id: !input telefon
+        title: "✅ Strömmen tillbaka"
+        message: >
+          Strömmen återvände inom {{ minuter_pa_batteri | int }} minuter.
+          NAS:en stängs inte ner.
+        data:
+          priority: high

@@ -1,0 +1,118 @@
+blueprint:
+  name: UPS – starta NAS när strömmen är tillbaka
+  author: Kenn1b
+  source_url: https://github.com/Kenn1b/ha-ups-nas/blob/main/blueprints/ups-nas-start.yaml
+  domain: automation
+  homeassistant:
+    min_version: 2024.10.0
+  description: >
+    Slår på uttaget till NAS:en när UPS:en haft nätström i några minuter, efter att
+    NAS:en stängts ner av blueprinten **UPS – stäng ner NAS säkert vid strömavbrott**.
+
+
+    Kräver att NAS:en har BIOS-inställningen *starta när strömmen kommer tillbaka*
+    (Power on after AC loss / Restore on AC power loss), se README.
+
+
+    Startar bara om avstängningen faktiskt körts den senaste halvtimmen, så en NAS du
+    själv stängt av startas inte igen. Räknar nätström även medan UPS:en laddar
+    batteriet (`OL CHRG`), annars kunde starten dröja tills batteriet är fulladdat.
+  input:
+    ups_status:
+      name: UPS-status (råa flaggor)
+      description: Samma NUT-sensor som i avstängningsautomationen (*Statusdata*).
+      selector:
+        entity:
+          filter:
+            - integration: nut
+              domain: sensor
+    uttag:
+      name: Uttag till NAS:en
+      selector:
+        entity:
+          filter:
+            - domain: switch
+    avstangningsautomation:
+      name: Avstängningsautomationen
+      description: Automationen du skapade från blueprinten *UPS – stäng ner NAS säkert vid strömavbrott*.
+      selector:
+        entity:
+          filter:
+            - domain: automation
+    stabil_minuter:
+      name: Minuter med stabil ström innan start
+      default: 5
+      selector:
+        number:
+          min: 1
+          max: 60
+          unit_of_measurement: min
+    telefon:
+      name: Telefon för notiser
+      selector:
+        device:
+          filter:
+            - integration: mobile_app
+
+mode: single
+
+# Mallar i triggrar ser bara trigger_variables, inte variables
+trigger_variables:
+  ups_status: !input ups_status
+
+variables:
+  ups_status: !input ups_status
+  avstangningsautomation: !input avstangningsautomation
+  stabil_minuter: !input stabil_minuter
+
+triggers:
+  - alias: Nätström (flaggan OL) en stund – även medan UPS:en laddar
+    trigger: template
+    value_template: "{{ 'OL' in states(ups_status).split() }}"
+    for:
+      minutes: !input stabil_minuter
+    id: stabil_strom
+  - alias: Uttaget bröts sent (strömmen kom tillbaka under nedstängningen)
+    trigger: state
+    entity_id: !input uttag
+    to: "off"
+    for:
+      seconds: 10
+    id: uttag_av
+
+conditions:
+  - condition: state
+    entity_id: !input uttag
+    state: "off"
+  - alias: Nätström just nu
+    condition: template
+    value_template: "{{ 'OL' in states(ups_status).split() }}"
+  - alias: Avstängningen kördes den senaste halvtimmen (annars är NAS:en avstängd med flit)
+    condition: template
+    value_template: >
+      {% set t = state_attr(avstangningsautomation, 'last_triggered') %}
+      {{ t is not none and (now() - t).total_seconds() < 1800 + stabil_minuter | int * 60 }}
+
+actions:
+  - alias: Sen avstängning – vänta tills strömmen varit stabil
+    if:
+      - condition: trigger
+        id: uttag_av
+    then:
+      - delay:
+          minutes: !input stabil_minuter
+      - condition: template
+        value_template: "{{ 'OL' in states(ups_status).split() }}"
+      - condition: state
+        entity_id: !input uttag
+        state: "off"
+  - action: switch.turn_on
+    target:
+      entity_id: !input uttag
+  - domain: mobile_app
+    type: notify
+    device_id: !input telefon
+    title: "⚡ Strömmen stabil: NAS:en startar"
+    message: >
+      Nätströmmen har varit tillbaka i {{ stabil_minuter | int }} minuter.
+      Uttaget har slagits på och NAS:en startar nu.
