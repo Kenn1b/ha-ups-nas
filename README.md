@@ -1,3 +1,5 @@
+<img src="https://raw.githubusercontent.com/Kenn1b/kenn1b/main/assets/logo.svg" width="72" align="right" alt="Kenn1b">
+
 # 🔋 UPS: säker nedstängning och omstart av NAS i Home Assistant
 
 Två blueprints som skyddar en NAS (t.ex. TrueNAS) vid strömavbrott och **startar den automatiskt igen** när strömmen är tillbaka, utan att någon behöver trycka på en knapp.
